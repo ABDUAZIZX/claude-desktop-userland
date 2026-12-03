@@ -580,6 +580,16 @@ make_repo_fixture() {
   } >"$fx/Release"
   # a failure here surfaces as a missing InRelease in the assertions below
   GNUPGHOME="$gh" gpg --batch --quiet --yes --clearsign --digest-algo SHA512 -o "$fx/srv/InRelease" "$fx/Release" 2>/dev/null
+  # detached layout, served only after fixture_detached
+  rm -f "$fx/srv/Release" "$fx/srv/Release.gpg"
+  GNUPGHOME="$gh" gpg --batch --quiet --yes --detach-sign --digest-algo SHA512 -o "$fx/Release.gpg" "$fx/Release" 2>/dev/null
+}
+
+# fixture_detached FIXTURE -- serve Release + Release.gpg and no InRelease
+fixture_detached() {
+  rm -f "$1/srv/InRelease"
+  cp "$1/Release" "$1/srv/Release"
+  cp "$1/Release.gpg" "$1/srv/Release.gpg"
 }
 
 # run_main_offline FIXTURE HOME ARGS... -- main() against the fixture, no network
@@ -596,12 +606,17 @@ for a in "\$@"; do
   prev="\$a"; url="\$a"
 done
 case "\$url" in
-  */key.asc)                  cp "$fx/srv/key.asc" "\$out" ;;
-  */dists/stable/InRelease)   cp "$fx/srv/InRelease" "\$out" ;;
-  */dists/stable/main/*/Packages) cp "$fx/srv/Packages" "\$out" ;;
-  */pool/pkg.deb)             cp "$fx/srv/pool/pkg.deb" "\$out" ;;
+  */key.asc)                  src="$fx/srv/key.asc" ;;
+  */dists/stable/InRelease)   src="$fx/srv/InRelease" ;;
+  */dists/stable/Release)     src="$fx/srv/Release" ;;
+  */dists/stable/Release.gpg) src="$fx/srv/Release.gpg" ;;
+  */dists/stable/main/*/Packages) src="$fx/srv/Packages" ;;
+  */pool/pkg.deb)             src="$fx/srv/pool/pkg.deb" ;;
   *) echo "fake curl: unexpected URL \$url" >&2; exit 22 ;;
 esac
+# like curl -f on a 404
+[ -f "\$src" ] || exit 22
+cp "\$src" "\$out"
 FAKE
   chmod +x "$fcurl/curl"
   env HOME="$home" PATH="$fcurl:$PATH" bash -c '
@@ -677,6 +692,80 @@ t_date_floor_modes() {
   unset FX
 }
 
+# --- detached Release.gpg fallback ---------------------------------------------
+t_detached_release() {
+  if ! command -v gpg >/dev/null 2>&1; then
+    skip "detached Release.gpg fallback" "gpg not installed"; return 0
+  fi
+  local fx="$WORK/repo-detached" now out home st fpr gh
+  now="$(date -u +%s)"
+  make_repo_fixture "$fx" $((now - 600)) 1.2.3 || { nok "build signed repository fixture (detached)"; return 0; }
+  export FX="$fx"
+  fpr="$(cat "$fx/fpr")"; gh="$fx/gnupg"
+
+  # unit: verify_detached_release against the fixture key only
+  local u="$WORK/detached-unit"; mkdir -p "$u"
+  cp "$fx/Release" "$fx/Release.gpg" "$u/"
+  expect_rc 0 "detached: good signature with the pinned fingerprint accepted" \
+    env GNUPGHOME="$gh" bash -c '. "$1"; GPG=gpg; verify_detached_release "$2/Release" "$2/Release.gpg" "$3"' _ "$SCRIPT" "$u" "$fpr"
+  expect_rc 1 "detached: VALIDSIG for another fingerprint rejected" \
+    env GNUPGHOME="$gh" bash -c '. "$1"; GPG=gpg; verify_detached_release "$2/Release" "$2/Release.gpg" "$3"' _ "$SCRIPT" "$u" "0000000000000000000000000000000000000000"
+  sed 's/^Suite: stable$/Suite: tampered/' "$fx/Release" >"$u/Release.tampered"
+  expect_rc 1 "detached: modified Release rejected" \
+    env GNUPGHOME="$gh" bash -c '. "$1"; GPG=gpg; verify_detached_release "$2/Release.tampered" "$2/Release.gpg" "$3"' _ "$SCRIPT" "$u" "$fpr"
+  # an inline-signed message in place of the detached signature
+  printf 'Suite: other\n' >"$u/other"
+  GNUPGHOME="$gh" gpg --batch --quiet --yes --sign -o "$u/inline.gpg" "$u/other" 2>/dev/null
+  expect_rc 1 "detached: a signed message (literal data) in Release.gpg rejected" \
+    env GNUPGHOME="$gh" bash -c '. "$1"; GPG=gpg; verify_detached_release "$2/Release" "$2/inline.gpg" "$3"' _ "$SCRIPT" "$u" "$fpr"
+  # Release itself must not be an OpenPGP envelope
+  cp "$fx/srv/InRelease" "$u/Release.armored"
+  GNUPGHOME="$gh" gpg --batch --quiet --yes --detach-sign -o "$u/Release.armored.gpg" "$u/Release.armored" 2>/dev/null
+  expect_rc 1 "detached: armored Release rejected even with a valid signature" \
+    env GNUPGHOME="$gh" bash -c '. "$1"; GPG=gpg; verify_detached_release "$2/Release.armored" "$2/Release.armored.gpg" "$3"' _ "$SCRIPT" "$u" "$fpr"
+
+  # end to end: no InRelease, Release + Release.gpg only
+  home="$WORK/hdetached"; st="$home/.local/share/claude-desktop/state/last-release-date"; mkdir -p "$home"
+  fixture_detached "$fx"
+  out="$(run_main_offline "$fx" "$home" --check)"
+  if grep -q 'detached Release.gpg' <<<"$out" && grep -q 'package index verified' <<<"$out" \
+     && [ "$(cat "$st" 2>/dev/null)" = $((now - 600)) ]; then
+    ok "detached: --check verifies via Release.gpg and raises the Date floor"
+  else
+    nok "detached: --check verifies via Release.gpg and raises the Date floor" "$(tail -n 5 <<<"$out")"
+  fi
+
+  # tampered Release: refused, floor unchanged
+  home="$WORK/hdetached-bad"; st="$home/.local/share/claude-desktop/state/last-release-date"; mkdir -p "$home"
+  sed -i 's/^Suite: stable$/Suite: tampered/' "$fx/srv/Release"
+  out="$(run_main_offline "$fx" "$home" --check)"
+  if grep -q 'Release signature verification FAILED' <<<"$out" && [ ! -e "$st" ]; then
+    ok "detached: tampered Release refused, no Date recorded"
+  else
+    nok "detached: tampered Release refused, no Date recorded" "$(tail -n 3 <<<"$out")"
+  fi
+
+  # missing Release.gpg: a download failure, never an unsigned fallback
+  cp "$fx/Release" "$fx/srv/Release"; rm -f "$fx/srv/Release.gpg"
+  out="$(run_main_offline "$fx" "$home" --check)"
+  if grep -q 'could not download Release.gpg' <<<"$out" && [ ! -e "$st" ]; then
+    ok "detached: missing Release.gpg fails closed"
+  else
+    nok "detached: missing Release.gpg fails closed" "$(tail -n 3 <<<"$out")"
+  fi
+
+  # both served: InRelease is preferred (a broken Release.gpg is not consulted)
+  make_repo_fixture "$fx" $((now - 600)) 1.2.3
+  printf 'garbage\n' >"$fx/srv/Release.gpg"; cp "$fx/Release" "$fx/srv/Release"
+  out="$(run_main_offline "$fx" "$home" --check)"
+  if grep -q 'InRelease signature valid' <<<"$out" && ! grep -q 'detached' <<<"$out"; then
+    ok "detached: InRelease preferred when both layouts are served"
+  else
+    nok "detached: InRelease preferred when both layouts are served" "$(tail -n 5 <<<"$out")"
+  fi
+  unset FX
+}
+
 # --- CHANGELOG has a dated entry for the script's version ---------------------
 # changelog_dated_heading FILE VERSION -- prints the date if "## VERSION (YYYY-MM-DD)"
 # exists with a real calendar date
@@ -743,7 +832,7 @@ t_skip_record_timing() {
 }
 
 # Test groups register themselves here.
-TESTS=(t_sourcing t_apparmor t_libs t_extract t_release_dates t_downgrade t_date_floor t_skip_record t_readme t_version_format t_date_floor_modes t_changelog t_skip_record_timing t_readme_git t_payload_verdict t_fail_ids t_release_sums t_rollback t_auto_update t_auto_update_units)
+TESTS=(t_sourcing t_apparmor t_libs t_extract t_release_dates t_downgrade t_date_floor t_skip_record t_readme t_version_format t_date_floor_modes t_detached_release t_changelog t_skip_record_timing t_readme_git t_payload_verdict t_fail_ids t_release_sums t_rollback t_auto_update t_auto_update_units)
 
 t_readme_git() {
   if ! command -v git >/dev/null 2>&1; then

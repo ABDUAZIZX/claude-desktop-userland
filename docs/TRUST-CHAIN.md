@@ -70,6 +70,22 @@ the payload that gpg extracted from inside the signature envelope. Parsing the
 raw `InRelease` instead would be a mistake: an attacker could append unsigned
 lines after the signed block and a naive parser would read them.
 
+**Detached fallback.** When the repository serves no `InRelease` (a 404 or
+any other download failure), the script fetches `Release` and `Release.gpg`
+and runs
+
+```
+gpg --batch --status-fd 1 --verify Release.gpg Release
+```
+
+It accepts only if `Release` contains no OpenPGP armor, `Release.gpg` holds
+signature packets and nothing else (`--list-packets`), and gpg reports a
+`VALIDSIG` whose primary-key fingerprint is the pinned one. `Release` is then
+copied to `Release.verified`: the bytes parsed are exactly the bytes gpg
+verified. A missing `Release.gpg` is a download failure; there is no unsigned
+path. Serving only one layout gives an attacker nothing: both are signed by
+the same key and go through the same freshness and floor checks below.
+
 **Provides:** authenticated SHA256 checksums for every index in the
 distribution, plus the freshness fields (`Date`, `Valid-Until`) that APT would
 normally use for replay protection.
@@ -84,7 +100,7 @@ verification, `Date` and `Valid-Until` are read from `Release.verified` only:
 - Either field missing or unparseable: refused.
 - `Date` older than the newest `Date` already verified on this machine:
   refused. The floor lives in `~/.local/share/claude-desktop/state/last-release-date`
-  and is raised as soon as `InRelease` (signature, freshness, floor) and the
+  and is raised as soon as the signed `Release` (signature, freshness, floor) and the
   `Packages` index it pins (Link 4) have verified, in every mode that fetches
   the index: install, `--force`, `--check`, `--inspect`, and runs that end
   with "already up to date". The `.deb` is not needed for it: the `Date` is a

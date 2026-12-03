@@ -80,13 +80,14 @@ that would install unattended and change what is launched without review.
 **Freshness depends on the local clock.** `Valid-Until` is enforced: an
 expired index is refused, and so is one whose `Date` lies more than 10
 minutes in the future. Both fields are read from gpg's verified output only,
-and `InRelease` must be a single clear-signed block with nothing outside it.
+and `InRelease` must be a single clear-signed block with nothing outside it
+(with the detached `Release.gpg` layout, `Release` must be plain text).
 A badly wrong system clock makes either check misfire, in the safe direction
 (refusal). Missing `Date` or `Valid-Until` fields also cause a refusal.
 
 **The `Date` floor is local and resettable.** The newest verified `Date` is
 kept in `~/.local/share/claude-desktop/state/`. It is raised on every run
-that verifies `InRelease` and the `Packages` index, `--check` and "already up
+that verifies the signed `Release` and the `Packages` index, `--check` and "already up
 to date" included, so it tracks the newest index this machine has seen.
 `--uninstall` removes it with the rest of the install, and
 anything that can write to your home directory can edit it. A corrupt state
