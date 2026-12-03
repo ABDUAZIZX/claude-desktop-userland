@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.1 (2026-12-03)
+
+- Fallback to `Release` + detached `Release.gpg` when the repository serves
+  no `InRelease`. Anthropic's repository stopped serving `InRelease` around
+  2026-12-02, so 1.3.0 failed every run with "could not download InRelease"
+  (installs, `--check` and the auto-update timer). The detached path requires
+  plain-text `Release`, signature packets only in `Release.gpg`, and a
+  `VALIDSIG` naming the pinned fingerprint; freshness, the `Date` floor and
+  the SHA256 chain are unchanged. `InRelease` is still preferred when served
+
 ## 1.3.0 (2026-11-23)
 
 - `--enable-auto-update` / `--disable-auto-update`: a daily systemd user

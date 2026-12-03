@@ -52,8 +52,11 @@ Then three things must be checked against the target repository:
 
 ## Two APT signature layouts
 
-The script assumes `InRelease` (inline clear-signature). Older or more
-conservative repositories publish a detached signature instead:
+The script prefers `InRelease` (inline clear-signature) and falls back to a
+detached signature when `InRelease` is not served (see
+`verify_detached_release` in the script, which also pins the fingerprint in
+`VALIDSIG` and refuses a `Release.gpg` carrying literal data). The bare
+pattern:
 
 ```bash
 curl -fsSLo Release     "$REPO_BASE/dists/$SUITE/Release"

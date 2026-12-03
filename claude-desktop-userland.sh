@@ -11,10 +11,12 @@
 #   1. signing key downloaded, fingerprint compared to the pinned one
 #   2. key imported into an ISOLATED keyring (your ~/.gnupg is untouched)
 #   3. InRelease must be one clear-signed block; signature verified against
-#      that keyring only
+#      that keyring only. If the repository serves no InRelease, Release is
+#      verified against the detached Release.gpg instead (VALIDSIG must name
+#      the pinned fingerprint; the .gpg file may hold signature packets only)
 #   4. Date / Valid-Until read from the verified content: expired or future
 #      index refused, and an index older than the last one verified refused
-#   5. Packages index verified by SHA256 from the verified InRelease
+#   5. Packages index verified by SHA256 from the verified Release
 #   6. version must be N(.N)*; a downgrade is refused
 #   7. .deb verified by SHA256 from the verified Packages index
 # Maintainer scripts are never executed. --allow-downgrade relaxes the two
@@ -46,7 +48,7 @@ KEY_URL="https://downloads.claude.ai/claude-desktop/key.asc"
 REPO_BASE="https://downloads.claude.ai/claude-desktop/apt/stable"
 KEY_FPR="31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
 PKG_NAME="claude-desktop"
-SELF_VERSION="1.3.0"
+SELF_VERSION="1.3.1"
 
 BASE="${XDG_DATA_HOME:-$HOME/.local/share}/claude-desktop"
 VERSIONS="$BASE/versions"
@@ -580,7 +582,8 @@ run_host_checks() {
 
 # --- repository freshness ----------------------------------------------------
 # Every field read here comes from gpg's output (Release.verified), never from
-# the raw InRelease: text outside the signed block is not trusted.
+# the raw InRelease: text outside the signed block is not trusted. (With a
+# detached Release.gpg, Release.verified is the exact file gpg verified.)
 
 RELEASE_MAX_FUTURE=600   # seconds a Date may lie ahead of the local clock
 
@@ -595,6 +598,25 @@ inrelease_well_formed() {
     && [ "$(grep -c '^-----BEGIN PGP SIGNED MESSAGE-----$' "$f")" = 1 ] \
     && [ "$(grep -c '^-----BEGIN PGP SIGNATURE-----$' "$f")" = 1 ] \
     && [ "$(grep -c '^-----END PGP SIGNATURE-----$' "$f")" = 1 ]
+}
+
+# sig_only_packets SIG -- the detached signature file holds signature packets
+# and nothing else (no literal data that gpg could verify instead of Release).
+sig_only_packets() {
+  local hdrs
+  hdrs="$("$GPG" --batch --list-packets "$1" 2>/dev/null | grep '^:')" || return 1
+  [ -n "$hdrs" ] && ! grep -qv '^:signature packet:' <<<"$hdrs"
+}
+
+# verify_detached_release RELEASE SIG FPR -- Release must be plain text (no
+# OpenPGP armor), SIG only signature packets, and gpg must report a VALIDSIG
+# whose primary key fingerprint (last field) is FPR.
+verify_detached_release() {
+  local rel="$1" sig="$2" fpr="$3" status
+  if grep -q '^-----BEGIN PGP' "$rel"; then return 1; fi
+  sig_only_packets "$sig" || return 1
+  status="$("$GPG" --batch --status-fd 1 --verify "$sig" "$rel" 2>/dev/null)" || return 1
+  awk -v f="$fpr" '$1 == "[GNUPG:]" && $2 == "VALIDSIG" && $NF == f { ok = 1 } END { exit !ok }' <<<"$status"
 }
 
 # release_field FILE FIELD -- value from the first paragraph of a Release file
@@ -1147,13 +1169,26 @@ mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
 "$GPG" --batch --quiet --import key.asc
 # isolated keyring holds ONLY this key -> a good signature can only be Anthropic's
 
-# --- 2. verify InRelease ---------------------------------------------------
+# --- 2. verify the signed Release ------------------------------------------
+# Prefer the clear-signed InRelease; if the repository does not serve it,
+# fall back to Release + detached Release.gpg (same key, same checks after).
 c_info "verifying repository index signature"
-curl -fsSLo InRelease "$REPO_BASE/dists/stable/InRelease" || die "could not download InRelease"
-inrelease_well_formed InRelease || die "InRelease is not a single clear-signed block; refusing"
-"$GPG" --batch --quiet --yes --output Release.verified --decrypt InRelease \
-  || die "InRelease signature verification FAILED"
-c_ok "InRelease signature valid"
+rm -f InRelease Release Release.gpg Release.verified
+if curl -fsSLo InRelease "$REPO_BASE/dists/stable/InRelease"; then
+  inrelease_well_formed InRelease || die "InRelease is not a single clear-signed block; refusing"
+  "$GPG" --batch --quiet --yes --output Release.verified --decrypt InRelease \
+    || die "InRelease signature verification FAILED"
+  c_ok "InRelease signature valid"
+else
+  rm -f InRelease
+  c_info "no InRelease; using Release with detached Release.gpg"
+  curl -fsSLo Release "$REPO_BASE/dists/stable/Release" || die "could not download Release"
+  curl -fsSLo Release.gpg "$REPO_BASE/dists/stable/Release.gpg" || die "could not download Release.gpg"
+  verify_detached_release Release Release.gpg "$KEY_FPR" \
+    || die "Release signature verification FAILED"
+  cp Release Release.verified
+  c_ok "Release signature valid (detached Release.gpg)"
+fi
 verify_release_freshness Release.verified "$(date -u +%s)" || die "repository index failed the freshness check"
 check_date_floor "$RELEASE_DATE_EPOCH" "$RELEASE_DATE_STATE" "$ALLOW_DOWNGRADE" || die "older repository index refused"
 
@@ -1166,12 +1201,12 @@ $(awk -v p="$IDX_PATH" '
     f && $3==p {print $1, $2, $3; exit}
   ' Release.verified)
 EOF
-[ -n "${IDX_SHA:-}" ] || die "index $IDX_PATH not listed in the signed InRelease"
+[ -n "${IDX_SHA:-}" ] || die "index $IDX_PATH not listed in the signed Release"
 
 curl -fsSLo Packages "$REPO_BASE/dists/stable/$IDX_PATH" || die "could not download Packages"
 echo "$IDX_SHA  Packages" | sha256sum -c --quiet - || die "Packages checksum mismatch"
 c_ok "package index verified"
-# InRelease and the Packages index it pins are verified: raise the Date floor
+# The signed Release and the Packages index it pins are verified: raise the Date floor
 save_release_date "$RELEASE_DATE_STATE" "$RELEASE_DATE_EPOCH" || die "could not record the verified index Date"
 }
 

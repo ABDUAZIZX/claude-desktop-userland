@@ -12,16 +12,16 @@ Tested on Bluefin LTS (see [Compatibility](#compatibility)). The approach is
 meant for immutable systems and works just as well on a mutable distro where
 you simply do not want vendor packages in `/usr`.
 
-Install from the `v1.3.0` tag, not from `main`. Check the script's SHA256,
+Install from the `v1.3.1` tag, not from `main`. Check the script's SHA256,
 then the release signature, before running it:
 
 ```
-curl -fsSLO https://raw.githubusercontent.com/ABDUAZIZX/claude-desktop-userland/v1.3.0/claude-desktop-userland.sh
-echo "64372afe7e636888148bb58cbbe915ec03b1dc40ab2a4694f0e76c761944bef7  claude-desktop-userland.sh" | sha256sum -c -
+curl -fsSLO https://raw.githubusercontent.com/ABDUAZIZX/claude-desktop-userland/v1.3.1/claude-desktop-userland.sh
+echo "3ad9de91345e04e4db960244c5f5233ff4238f291a700176bf3d4fff6803bc22  claude-desktop-userland.sh" | sha256sum -c -
 
 # release signature: SHA256SUMS signed with the release key (from 1.2.0 on)
-curl -fsSLO https://github.com/ABDUAZIZX/claude-desktop-userland/releases/download/v1.3.0/SHA256SUMS
-curl -fsSLO https://github.com/ABDUAZIZX/claude-desktop-userland/releases/download/v1.3.0/SHA256SUMS.sig
+curl -fsSLO https://github.com/ABDUAZIZX/claude-desktop-userland/releases/download/v1.3.1/SHA256SUMS
+curl -fsSLO https://github.com/ABDUAZIZX/claude-desktop-userland/releases/download/v1.3.1/SHA256SUMS.sig
 curl -fsSL https://api.github.com/users/ABDUAZIZX/ssh_signing_keys \
   | grep -o '"key": *"[^"]*"' | cut -d'"' -f4 > signing_key.pub
 ssh-keygen -lf signing_key.pub   # must be SHA256:DFqKPwKi7WOq6aOIBO9yx6LqjhgqC/n29X6v4u8oVsI
@@ -72,8 +72,11 @@ payload into `~/.local/share`. The base image stays untouched, so
 2. Imports that key into a throwaway keyring in `$TMPDIR`. Your `~/.gnupg` is
    never opened or modified.
 3. Verifies the clear-signed `InRelease` file for `stable` against that keyring,
-   which contains exactly one key.
-4. Reads the SHA256 of the `Packages` index **from the verified `InRelease`**,
+   which contains exactly one key. If the repository serves no `InRelease`
+   (Anthropic's has served only `Release` + detached `Release.gpg` since
+   2026-12), it verifies `Release` against `Release.gpg` instead, requiring a
+   valid signature from the pinned fingerprint.
+4. Reads the SHA256 of the `Packages` index **from the verified `Release`**,
    downloads the index and checks it.
 5. Reads the SHA256 of the `.deb` **from the verified index**, downloads the
    package and checks it.
@@ -127,7 +130,7 @@ Output of `./claude-desktop-userland.sh --help`, verbatim:
 
 <!-- usage:begin -->
 ```
-claude-desktop-userland.sh 1.3.0
+claude-desktop-userland.sh 1.3.1
 
 Installs the official Claude Desktop .deb into $HOME on an rpm-ostree /
 bootc system, without dpkg, without layering, without root.
@@ -466,9 +469,10 @@ then this method, and layering last.
 - **`Valid-Until` is enforced.** An expired repository index is refused, and
   so is one whose `Date` is more than 10 minutes in the future. Both fields
   are read only from the content gpg verified; `InRelease` must be a single
-  clear-signed block with nothing outside it.
-- **An index older than the last one verified is refused.** Once `InRelease`
-  and the `Packages` index it pins have verified, the index `Date` is stored
+  clear-signed block with nothing outside it, and with the detached layout
+  `Release` must be plain text and `Release.gpg` signature packets only.
+- **An index older than the last one verified is refused.** Once the signed
+  `Release` and the `Packages` index it pins have verified, the index `Date` is stored
   in `~/.local/share/claude-desktop/state/`, in every mode that fetches the
   index (install, `--force`, `--check`, `--inspect`, and when already up to
   date). A later index with an older `Date` is rejected as a possible
